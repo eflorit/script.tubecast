@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 import contextlib
 import operator
+import random
+import re
 import socket
 import struct
 import threading
+import time
+
+from email.utils import formatdate
 
 from resources.lib.kodi import kodilogging
 from resources.lib.kodi.utils import get_setting_as_bool
 from resources.lib.tubecast.kodicast import Kodicast
-from resources.lib.tubecast.utils import build_template
 
 from socketserver import DatagramRequestHandler, ThreadingUDPServer
 
@@ -101,52 +105,128 @@ class MulticastServer(ControlMixin, ThreadingUDPServer):
         self.socket.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, ttl)
 
     def server_close(self):
-        self.handle_membership(socket.IP_DROP_MEMBERSHIP)
+        try:
+            self.handle_membership(socket.IP_DROP_MEMBERSHIP)
+        except Exception as e:
+            logger.error(e)
+
+        # Without this the multicast socket stays bound to port 1900 and
+        # restarting the addon fails with "Address already in use".
+        ThreadingUDPServer.server_close(self)
+
+
+# Search targets we answer to.  DIAL clients use the service/device urn,
+# generic UPnP controllers use "ssdp:all" or "upnp:rootdevice".
+DIAL_SERVICE_TYPE = "urn:dial-multiscreen-org:service:dial:1"
+DIAL_DEVICE_TYPE = "urn:dial-multiscreen-org:device:dial:1"
+ROOT_DEVICE = "upnp:rootdevice"
+SSDP_ALL = "ssdp:all"
+
+ANSWERED_SEARCH_TARGETS = (DIAL_SERVICE_TYPE, DIAL_DEVICE_TYPE, ROOT_DEVICE, SSDP_ALL)
+
+ST_PATTERN = re.compile(r"^ST[ \t]*:[ \t]*(.+?)[ \t\r]*$",
+                        re.IGNORECASE | re.MULTILINE)
+MX_PATTERN = re.compile(r"^MX[ \t]*:[ \t]*(\d+)[ \t\r]*$",
+                        re.IGNORECASE | re.MULTILINE)
 
 
 class SSDPHandler(DatagramRequestHandler):
 
-    header = '''\
-HTTP/1.1 200 OK\r
-LOCATION: http://{{ ip }}:{{ port }}/ssdp/device-desc.xml\r
-CACHE-CONTROL: max-age=1800\r
-EXT: \r
-SERVER: UPnP/1.0\r
-BOOTID.UPNP.ORG: 1\r
-USN: uuid:{{ uuid }}\r
-ST: urn:dial-multiscreen-org:service:dial:1\r
-\r
-'''
+    # The DIAL specification requires CACHE-CONTROL, LOCATION, ST, USN and
+    # BOOTID.UPNP.ORG.  The USN of a service response has to be
+    # "uuid:<udn>::<search target>" -- a bare uuid, which this addon used to
+    # send, is not valid and stricter clients drop the response.
+    header = (
+        "HTTP/1.1 200 OK\r\n"
+        "CACHE-CONTROL: max-age=1800\r\n"
+        "DATE: {date}\r\n"
+        "EXT: \r\n"
+        "LOCATION: http://{ip}:{port}/ssdp/device-desc.xml\r\n"
+        "SERVER: Linux/1.0 UPnP/1.0 TubeCast/1.0\r\n"
+        "ST: {st}\r\n"
+        "USN: uuid:{uuid}::{st}\r\n"
+        "BOOTID.UPNP.ORG: 1\r\n"
+        "CONFIGID.UPNP.ORG: 1\r\n"
+        "\r\n"
+    )
 
     def handle(self):
         data = self.request[0].strip()
         self.datagram_received(data, self.client_address)
 
     def reply(self, data, address):
-        socket = self.request[1]
-        socket.sendto(bytes(data, 'utf-8'), address)
+        sock = self.request[1]
+        sock.sendto(bytes(data, 'utf-8'), address)
 
     @staticmethod
     def get_remote_ip(address):
-        # Create a socket to determine what address the client should use
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(address)
-        iface = s.getsockname()[0]
-        return iface
+        # Work out which of our addresses the client can reach us on.
+        with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_DGRAM)) as s:
+            s.connect(address)
+            return s.getsockname()[0]
+
+    @staticmethod
+    def _search_targets(message):
+        """Search targets to answer for an M-SEARCH, most specific first."""
+        match = ST_PATTERN.search(message)
+        if not match:
+            return ()
+
+        search_target = match.group(1)
+        if search_target not in ANSWERED_SEARCH_TARGETS:
+            return ()
+
+        if search_target == SSDP_ALL:
+            # Answer once per target we actually implement.
+            return (DIAL_SERVICE_TYPE, DIAL_DEVICE_TYPE, ROOT_DEVICE)
+
+        return (search_target,)
 
     def datagram_received(self, datagram, address):
-        if get_setting_as_bool('debug-ssdp'):
+        debug = get_setting_as_bool('debug-ssdp')
+        if debug:
             logger.debug('Datagram received. Address:{}; Content:{}'.format(address, datagram))
-        if b"urn:dial-multiscreen-org:service:dial:1" in datagram and b"M-SEARCH" in datagram:
-            if get_setting_as_bool('debug-ssdp'):
-                logger.debug("Answering datagram")
 
-            _, port = self.server.chromecast_addr
-            data = build_template(self.header).render(
-                ip=self.get_remote_ip(address),
+        try:
+            message = datagram.decode('utf-8', 'replace')
+        except Exception:
+            return
+
+        if not message.startswith('M-SEARCH'):
+            return
+
+        search_targets = self._search_targets(message)
+        if not search_targets:
+            if debug:
+                logger.debug('Ignoring M-SEARCH for an unsupported search target')
+            return
+
+        # MX is the maximum number of seconds the client wants us to spread
+        # responses over.  Answering instantly is allowed and is what we want
+        # here, but a tiny jitter avoids flooding the client.
+        mx_match = MX_PATTERN.search(message)
+        if mx_match:
+            try:
+                delay = min(float(mx_match.group(1)), 2.0) * random.random()
+            except ValueError:
+                delay = 0
+            if delay:
+                time.sleep(delay)
+
+        _, port = self.server.chromecast_addr
+        ip = self.get_remote_ip(address)
+        date = formatdate(timeval=None, localtime=False, usegmt=True)
+
+        for search_target in search_targets:
+            data = self.header.format(
+                ip=ip,
                 port=port,
-                uuid=Kodicast.uuid
+                uuid=Kodicast.uuid,
+                st=search_target,
+                date=date,
             )
+            if debug:
+                logger.debug('Answering M-SEARCH for %s', search_target)
             self.reply(data, address)
 
 

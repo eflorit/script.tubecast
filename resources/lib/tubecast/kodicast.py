@@ -19,3 +19,9 @@ def generate_uuid():
     Kodicast.uuid = str(uuid.uuid5(
         uuid.NAMESPACE_DNS,
         friendly_name))
+    return Kodicast.uuid
+
+
+# Generated on import: the DIAL application is built when its module is
+# imported, and it needs the uuid to identify itself to the lounge service.
+generate_uuid()

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="script.tubecast" name="TubeCast" version="1.5.0+matrix.1" provider-name="enen92">
+<addon id="script.tubecast" name="TubeCast" version="1.6.0+matrix.1" provider-name="enen92">
     <requires>
         <import addon="xbmc.python" version="3.0.0"/>
         <import addon="script.module.bottle" version="0.12.0"/>
@@ -16,8 +16,13 @@
         <email>enen92@kodi.tv</email>
         <source>https://github.com/enen92/script.tubecast</source>
         <news>
-            [new] sync translations
-            [new] fix issue related to different href and rel (dial spec)
+            [fix] support the screen id secret the lounge API now requires (casting got stuck on "Connecting")
+            [fix] read the DIAL launch body as text/plain, as current YouTube clients send it
+            [fix] maintain RID/AID correctly so the lounge server stops dropping our messages
+            [fix] correct the DIAL device type and the SSDP USN; answer ssdp:all
+            [new] remember the screen id, so paired phones stay paired across restarts
+            [new] recover automatically from expired lounge sessions
+            [new] tools/standalone.py to run and debug the addon outside Kodi
         </news>
         <assets>
             <icon>resources/img/icon.png</icon>

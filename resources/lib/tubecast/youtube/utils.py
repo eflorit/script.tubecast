@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-import ast
+import json
 import logging
 import re
 from collections import namedtuple
@@ -12,12 +12,38 @@ logger = kodilogging.get_logger()
 Command = namedtuple("Command", ("code", "name", "data"))
 
 
+class CommandParseError(Exception):
+    """Raised when the payload of a command cannot be decoded."""
+
+
+def _parse_data(raw_data):
+    """Decode the payload of a command.
+
+    The payload is the comma separated remainder of a ``["name", ...]`` array,
+    so it is turned back into a JSON array before decoding.  A single value is
+    unwrapped, several values become a tuple.
+
+    JSON is used rather than :func:`ast.literal_eval` because the lounge server
+    sends genuine JSON: ``true``, ``false`` and ``null`` are not Python
+    literals and used to make the parser throw the whole command away.
+    """
+    try:
+        values = json.loads("[{}]".format(raw_data))
+    except ValueError as exc:
+        raise CommandParseError(raw_data) from exc
+
+    if len(values) == 1:
+        return values[0]
+
+    return tuple(values)
+
+
 def _command_from_match(match):
     code = int(match.group("code"))
     name = match.group("cmd")
     raw_data = match.group("data")
     if raw_data:
-        data = ast.literal_eval(raw_data)
+        data = _parse_data(raw_data)
     else:
         data = None
 
@@ -59,8 +85,8 @@ class CommandParser:
                 end_index = match.end()
                 try:
                     cmd = _command_from_match(match)
-                except SyntaxError:
-                    logger.exception("unable to parse command")
+                except CommandParseError:
+                    logger.exception("unable to parse command %r", match.group(0))
                 else:
                     yield cmd
         finally:

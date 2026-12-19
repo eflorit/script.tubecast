@@ -25,6 +25,20 @@ TubeCast is not a full Chromecast implementation **nor will it ever be**. It onl
 
 The addon is available from the Official Kodi repository.
 
+### Troubleshooting
+
+If the YouTube app finds Kodi but hangs on *Connecting*, or nothing shows up in the Kodi log, run the addon outside Kodi to see the whole conversation:
+
+```sh
+python3 tools/standalone.py --check     # is the YouTube lounge API reachable?
+python3 tools/standalone.py             # run the full addon, logging everything
+python3 tools/standalone.py --pair      # print a manual pairing code
+```
+
+`tools/standalone.py` runs the real DIAL server, SSDP responder and lounge client against a stubbed Kodi, printing every request, every command from the phone and the URL Kodi would have been asked to play. Run it on a machine on the same network as the phone and cast to it.
+
+Inside Kodi, enable *Debug SSDP*, *Debug commands* and *Debug HTTP requests* in the addon settings together with Kodi's own debug logging.
+
 ### Errors and issues
 
 Support will only be provided via the forum thread in [Kodi's Forums](https://forum.kodi.tv/showthread.php?tid=329153) or here on Github. If you obtained this addon from third party communities ask them for help.
@@ -39,6 +53,8 @@ You can help translating this addon at [Kodi's weblate](https://kodi.weblate.clo
 
 ### Notes
 
+- The lounge protocol is undocumented and Google changes it without warning. In December 2026 it started requiring a *screen id secret* alongside the screen id, which broke every receiver that did not send one. If casting breaks again, `tools/standalone.py --check` is the quickest way to see what the API is now complaining about.
+- Tubecast remembers its screen id in `tubecast.json` in the addon's userdata directory so that phones stay paired across restarts. Deleting that file forces a fresh registration.
 - Tubecast uses the `System.FriendlyName` infolabel to get the name to be advertised to the youtube application. In some systems this value is not available and the value defined for the setting `Kodi advertisement name (fallback)` will be used instead
 
 ### License
