@@ -50,9 +50,13 @@ class FakeLoungeSession(object):
         self.sent = []
         self.registered_codes = []
         self.register_result = True
+        self.reconnect_requested = False
 
     def wait_until_established(self, timeout=None):
         return self.established
+
+    def request_reconnect(self):
+        self.reconnect_requested = True
 
     def send(self, name, payload=None, retries=None):
         self.sent.append((name, payload or {}))

@@ -36,6 +36,19 @@ class Monitor(object):
         return self._abort_requested
 
     def waitForAbort(self, timeout=-1):
+        """Mirrors Kodi: a timeout <= 0 means "no timeout", i.e. block.
+
+        Kodi really does block there until abort is requested.  Raising keeps
+        a test from hanging while still failing loudly on the mistake.
+        """
+        if timeout is None or timeout <= 0:
+            if self._abort_requested:
+                return True
+
+            raise AssertionError(
+                "waitForAbort(%r) blocks until Kodi shuts down; "
+                "pass a positive timeout, or check abortRequested()" % (timeout,))
+
         return self._abort_requested
 
     def onNotification(self, sender, method, data):

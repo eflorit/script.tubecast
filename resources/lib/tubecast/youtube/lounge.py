@@ -84,14 +84,15 @@ class LoungeSession(object):
     """A single, long lived connection to the lounge service."""
 
     def __init__(self, device_id, screen_name, screen_app, on_command,
-                 sleep=None, theme=THEME_YOUTUBE):
+                 should_stop=None, theme=THEME_YOUTUBE):
         # type: (str, str, str, Callable, Callable, str) -> None
         self.params = BindParams(device_id, screen_name, screen_app, theme=theme)
         self.on_command = on_command
-        # ``sleep(seconds)`` returns True when the addon is shutting down.
-        # The default actually sleeps, so a caller that does not pass one does
-        # not turn a reconnect loop into a busy loop.
-        self._sleep = sleep if sleep is not None else self._default_sleep
+        # ``should_stop()`` reports whether the addon is shutting down.  It
+        # must not block: this used to be a sleep callable and was handed a
+        # timeout of 0 to poll it, but Kodi's Monitor.waitForAbort treats 0 as
+        # "no timeout" and blocked the session thread until Kodi exited.
+        self._should_stop = should_stop if should_stop is not None else (lambda: False)
 
         self.session = requests.Session()
         self.screen_id = None  # type: Optional[str]
@@ -99,6 +100,9 @@ class LoungeSession(object):
         self._load_screen()
 
         self._stop = threading.Event()
+        # Set to cut a reconnect back-off short when something needs the
+        # session right now, e.g. an incoming DIAL launch.
+        self._retry_now = threading.Event()
         self._thread = None  # type: Optional[threading.Thread]
         self._established = threading.Event()
         self._response = None  # type: Optional[requests.Response]
@@ -107,9 +111,6 @@ class LoungeSession(object):
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
-
-    def _default_sleep(self, seconds):  # type: (float) -> bool
-        return self._stop.wait(seconds)
 
     def start(self):  # type: () -> None
         """Start the background thread that owns the session."""
@@ -138,6 +139,14 @@ class LoungeSession(object):
             logger.warning("the lounge thread did not stop in time")
         else:
             self._thread = None
+
+    def request_reconnect(self):  # type: () -> None
+        """Cut any reconnect back-off short.
+
+        Called when something is actively waiting for the session, so a cast
+        attempt does not have to sit through a 30 second back-off.
+        """
+        self._retry_now.set()
 
     def wait_until_established(self, timeout=30):  # type: (float) -> bool
         """Block until the session is usable.
@@ -297,6 +306,7 @@ class LoungeSession(object):
     def _run(self):  # type: () -> None
         attempt = 0
         while not self._stop.is_set():
+            self._retry_now.clear()
             started = time.monotonic()
             try:
                 if not self.established:
@@ -331,22 +341,26 @@ class LoungeSession(object):
         logger.info("lounge session stopped")
 
     def _wait(self, seconds):  # type: (float) -> bool
-        """Sleep, waking early when this session or Kodi is shutting down.
+        """Sleep, waking early when there is a reason to.
 
-        Returns True when we should stop.  The injected sleep watches Kodi's
-        abort flag, which says nothing about ``stop()`` being called on us, so
-        both have to be observed.
+        Returns True when the session thread should stop.  Three things can
+        end the wait: ``stop()`` on this session, Kodi shutting down, and a
+        request to reconnect immediately.
         """
         deadline = time.monotonic() + seconds
-        while not self._stop.is_set():
+        while True:
+            if self._stop.is_set() or self._should_stop():
+                return True
+
+            if self._retry_now.is_set():
+                return False
+
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
 
-            if self._stop.wait(min(remaining, 1.0)):
-                return True
-
-            if self._sleep(0):
+            # Short slices so the checks above stay responsive.
+            if self._stop.wait(min(remaining, 0.5)):
                 return True
 
         return True

@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Session handling in the lounge client."""
+import time
+
 import pytest
 import requests
 
@@ -291,10 +293,45 @@ def test_wait_returns_immediately_once_stopped(session):
 def test_wait_also_watches_the_kodi_abort_flag(session):
     import time
 
-    session._sleep = lambda seconds: True  # Kodi is shutting down
+    session._should_stop = lambda: True  # Kodi is shutting down
     started = time.monotonic()
     assert session._wait(30) is True
     assert time.monotonic() - started < 2
+
+
+def test_wait_never_blocks_on_the_abort_check(session):
+    """Regression: the abort check must not be a blocking call.
+
+    This was a sleep callable polled with a timeout of 0, but Kodi's
+    Monitor.waitForAbort reads 0 as "no timeout" and blocks until Kodi exits.
+    The session thread wedged on its first reconnect back-off: no session, no
+    log output, and every later cast stuck on "Connecting".
+    """
+    import xbmc
+
+    session._should_stop = xbmc.Monitor().abortRequested
+    started = time.monotonic()
+    assert session._wait(0.2) is False
+    assert time.monotonic() - started < 2
+
+
+def test_a_reconnect_can_be_requested_immediately(session):
+    import threading
+    import time
+
+    done = threading.Event()
+    result = []
+
+    def wait():
+        result.append(session._wait(30))
+        done.set()
+
+    threading.Thread(target=wait, daemon=True).start()
+    time.sleep(0.1)
+    session.request_reconnect()
+
+    assert done.wait(3), "request_reconnect did not cut the back-off short"
+    assert result == [False]
 
 
 def test_stop_keeps_the_thread_reference_if_it_will_not_die(session, monkeypatch):
@@ -370,3 +407,73 @@ def test_a_long_poll_that_ends_at_once_does_not_become_a_busy_loop(session, monk
 
     # ~10 expected at a 50ms back-off; the bug produced millions.
     assert 1 <= len(listens) <= 40, len(listens)
+
+
+def test_the_session_recovers_after_repeated_failures(session, monkeypatch):
+    """The whole point of the back-off: it must come back, not give up."""
+    import threading
+
+    import resources.lib.tubecast.youtube.lounge as lounge
+    monkeypatch.setattr(lounge, "RECONNECT_DELAYS", (0.05,))
+
+    attempts = []
+
+    def flaky_begin():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise requests.ConnectionError("network down")
+        session._established.set()
+
+    monkeypatch.setattr(session, "_begin", flaky_begin)
+    monkeypatch.setattr(session, "_listen", lambda: time.sleep(0.05))
+
+    thread = threading.Thread(target=session._run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not session.established and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        assert session.established, "session never recovered"
+        assert len(attempts) >= 3
+    finally:
+        session._stop.set()
+        thread.join(timeout=5)
+
+
+def test_a_wedged_abort_check_cannot_stall_recovery(session, monkeypatch):
+    """End to end guard for the real-world failure.
+
+    With the Kodi-accurate mock, a should_stop that blocks would hang the
+    session thread here exactly as it did on the user's box.
+    """
+    import threading
+
+    import xbmc
+    import resources.lib.tubecast.youtube.lounge as lounge
+    monkeypatch.setattr(lounge, "RECONNECT_DELAYS", (0.05,))
+
+    session._should_stop = xbmc.Monitor().abortRequested
+
+    calls = []
+
+    def begin():
+        calls.append(1)
+        if len(calls) < 2:
+            raise requests.ConnectionError("blip")
+        session._established.set()
+
+    monkeypatch.setattr(session, "_begin", begin)
+    monkeypatch.setattr(session, "_listen", lambda: time.sleep(0.05))
+
+    thread = threading.Thread(target=session._run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not session.established and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        assert session.established
+    finally:
+        session._stop.set()
+        thread.join(timeout=5)

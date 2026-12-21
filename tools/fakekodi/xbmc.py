@@ -64,7 +64,8 @@ class Monitor(object):
         return _abort.is_set()
 
     def waitForAbort(self, timeout=-1):
-        if timeout is None or timeout < 0:
+        # Kodi treats a timeout <= 0 as "no timeout" and blocks until abort.
+        if timeout is None or timeout <= 0:
             _abort.wait()
         else:
             _abort.wait(timeout)

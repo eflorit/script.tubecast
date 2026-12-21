@@ -179,7 +179,7 @@ class YoutubeCastV1(object):
             screen_name=self.screen_name,
             screen_app=self.screen_app,
             on_command=self.handle_cmd,
-            sleep=self._sleep,
+            should_stop=self._should_stop,
         )
 
         self._lock = threading.Lock()
@@ -192,8 +192,8 @@ class YoutubeCastV1(object):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _sleep(seconds):  # type: (float) -> bool
-        return monitor.waitForAbort(seconds)
+    def _should_stop():  # type: () -> bool
+        return monitor.abortRequested()
 
     def start(self):  # type: () -> None
         logger.info("starting the youtube cast app as %r", self.screen_name)
@@ -278,6 +278,8 @@ class YoutubeCastV1(object):
 
         if not self.session.established:
             logger.info("waiting for the lounge session before pairing")
+            # Do not sit out a reconnect back-off while the phone waits.
+            self.session.request_reconnect()
 
         if not self.session.wait_until_established(LAUNCH_TIMEOUT):
             logger.error("no lounge session after %ss, cannot pair", LAUNCH_TIMEOUT)
